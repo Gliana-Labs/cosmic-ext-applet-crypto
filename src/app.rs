@@ -7,6 +7,7 @@ use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::{time, window::Id, Alignment, Length, Limits, Radians, Rotation, Subscription};
 use cosmic::surface;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use cosmic::prelude::*;
 use cosmic::widget;
@@ -105,11 +106,31 @@ pub struct AppModel {
     /// Latest successful quotes. Retained across failed refreshes so the panel keeps
     /// showing the last known prices rather than going blank.
     quotes: Vec<Quote>,
+    /// The currency `quotes` are priced in. Usually the configured one, but not in
+    /// the moment after the currency is switched, when the old prices are still on
+    /// screen: they keep their own symbol until the new ones arrive, rather than
+    /// briefly claiming dollars are yuan.
+    quotes_currency: String,
     /// Set when the most recent refresh failed while `quotes` still holds older data.
     stale: bool,
-    /// Set when there is nothing to show at all.
+    /// Why the most recent refresh failed, shown at the top of the popup. Kept
+    /// even while older prices are on screen: after switching currency, a failed
+    /// fetch otherwise just leaves the old prices up, which reads as the switch
+    /// having been ignored.
     error: Option<String>,
     loading: bool,
+    /// The latest good quotes per currency, so switching back to one seen within
+    /// the refresh interval is instant and costs no request. CoinGecko's public
+    /// tier rate limits quickly, and flipping between currencies is exactly the
+    /// burst that trips it.
+    recent: HashMap<String, Recent>,
+}
+
+/// Quotes remembered for one currency.
+struct Recent {
+    coins: Vec<String>,
+    quotes: Vec<Quote>,
+    at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -119,8 +140,15 @@ pub enum Message {
     UpdateConfig(Config),
     /// Timer fired, or the user pressed refresh.
     Refresh,
-    /// A fetch finished, successfully or not.
-    Fetched(Result<Vec<Quote>, String>),
+    /// A fetch finished, successfully or not. Carries what was asked for, so a
+    /// result that the config has since moved past can be recognised.
+    Fetched {
+        coins: Vec<String>,
+        currency: String,
+        result: Result<Vec<Quote>, String>,
+    },
+    /// A display currency was picked.
+    SelectCurrency(String),
     /// Hand a URL to the desktop's default handler.
     OpenUrl(String),
     /// The add-coin field changed.
@@ -146,7 +174,7 @@ impl AppModel {
     fn panel_label(&self) -> Option<String> {
         let coin = self.config.effective_panel_coin()?;
         let quote = self.quotes.iter().find(|q| q.id == coin)?;
-        let prefix = crypto::currency_prefix(&self.config.currency);
+        let prefix = crypto::currency_prefix(&self.quotes_currency);
 
         let label = match self.config.panel_style {
             PanelStyle::Full => {
@@ -193,7 +221,7 @@ impl AppModel {
         fl!("app-title")
     }
 
-    /// "updated 2m ago" — answers whether what is on screen is current, which a
+    /// "2m ago" — answers whether what is on screen is current, which a
     /// momentary success tick does not.
     fn freshness_label(&self) -> Option<String> {
         let secs = self.data_time?.elapsed().as_secs();
@@ -212,7 +240,42 @@ impl AppModel {
         self.loading = true;
         let coins = self.config.effective_coins();
         let currency = self.config.currency.clone();
-        cosmic::task::future(async move { Message::Fetched(crypto::fetch(&coins, &currency).await) })
+        cosmic::task::future(async move {
+            let result = crypto::fetch(&coins, &currency).await;
+            Message::Fetched { coins, currency, result }
+        })
+    }
+
+    /// Shows the configured currency's remembered quotes if they are still fresh,
+    /// otherwise fetches. A remembered entry for a different coin list does not
+    /// count: it would be missing rows, or show removed ones.
+    fn show_or_fetch(&mut self) -> Task<cosmic::Action<Message>> {
+        let coins = self.config.effective_coins();
+        let interval = self.config.refresh_interval();
+        if let Some(recent) = self.recent.get(&self.config.currency) {
+            if recent.coins == coins && recent.at.elapsed() < interval {
+                self.quotes = recent.quotes.clone();
+                self.quotes_currency = self.config.currency.clone();
+                self.data_time = Some(recent.at);
+                self.stale = false;
+                self.error = None;
+                return Task::none();
+            }
+        }
+        self.refresh()
+    }
+
+    /// The picker's entries: every offered fiat code, plus the configured one if it
+    /// is not among them (set by hand in the config file), so the picker can still
+    /// show what is actually in use rather than appearing unset.
+    fn currency_options(&self) -> Vec<String> {
+        let mut options: Vec<String> =
+            crypto::CURRENCIES.iter().map(|c| (*c).to_owned()).collect();
+        if !options.contains(&self.config.currency) {
+            options.push(self.config.currency.clone());
+            options.sort();
+        }
+        options
     }
 }
 
@@ -245,15 +308,16 @@ impl cosmic::Application for AppModel {
         // instantly, without waiting on — or depending on — a network round trip.
         let cached = crypto::load_cache();
         let interval = config.refresh_interval().as_secs();
-        let (quotes, cache_age) = match cached {
-            Some((quotes, age)) => (quotes, Some(age)),
-            None => (Vec::new(), None),
+        let (quotes, quotes_currency, cache_age) = match cached {
+            Some(c) => (c.quotes, c.currency, Some(c.age)),
+            None => (Vec::new(), config.currency.clone(), None),
         };
 
         // Only reach for the network if the cache is missing or already due. A panel
         // restart should not cost a request, which is what turns a burst of restarts
-        // into a rate limit.
-        let needs_fetch = cache_age.is_none_or(|age| age >= interval);
+        // into a rate limit. A cache in another currency is due regardless of age.
+        let needs_fetch = cache_age.is_none_or(|age| age >= interval)
+            || quotes_currency != config.currency;
 
         let mut app = AppModel {
             core,
@@ -269,8 +333,10 @@ impl cosmic::Application for AppModel {
                 .and_then(|age| Instant::now().checked_sub(Duration::from_secs(age))),
             stale: cache_age.is_some_and(|age| age >= interval),
             quotes,
+            quotes_currency,
             error: None,
             loading: false,
+            recent: HashMap::new(),
         };
 
         let task = if needs_fetch { app.refresh() } else { Task::none() };
@@ -338,7 +404,7 @@ impl cosmic::Application for AppModel {
             .into()
     }
 
-    fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
+    fn view_window(&self, id: Id) -> Element<'_, Self::Message> {
         // Take the up/down colours from the desktop theme rather than fixing them
         // here, so they track light and dark and any accent the user has set. The
         // SVG needs them as hex because it is generated as text.
@@ -347,14 +413,10 @@ impl cosmic::Application for AppModel {
         let down_hex = srgba_to_hex(palette.destructive.base);
 
         let row_spacing = cosmic::theme::spacing();
-        let prefix = crypto::currency_prefix(&self.config.currency);
+        let prefix = crypto::currency_prefix(&self.quotes_currency);
         let can_remove = self.quotes.len() > 1;
 
         let mut column = widget::list_column();
-
-        if let Some(error) = &self.error {
-            column = column.add(widget::text::caption(error.clone()));
-        }
 
         for quote in &self.quotes {
             // Only the symbol navigates. With a remove button in the same row, a
@@ -500,6 +562,20 @@ impl cosmic::Application for AppModel {
             }
         }
 
+        // Why the last refresh failed, just above the footer and the refresh
+        // button it relates to. A rate limit clears on its own, so for that case
+        // say when the next attempt is due instead of leaving it as a bare error.
+        if let Some(error) = &self.error {
+            let text = if error == crypto::RATE_LIMITED {
+                let secs = self.config.refresh_interval().as_secs();
+                let wait = if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) };
+                fl!("rate-limited", wait = wait)
+            } else {
+                error.clone()
+            };
+            column = column.add(widget::text::caption(text));
+        }
+
         // Every footer icon button is built the same way so none of them changes
         // size between states — mixing button::icon with button::custom made the
         // row jump the moment the spinner started.
@@ -529,6 +605,25 @@ impl cosmic::Application for AppModel {
             .padding(0)
             .on_press(Message::OpenUrl("https://www.coingecko.com/".to_owned()));
 
+        // The display currency, in the footer beside "All coins" so it takes no row
+        // of its own. popup_dropdown rather than dropdown: the plain one draws its
+        // menu inside this popup's surface, where it is clipped; this one opens the
+        // menu as a child surface of its own.
+        let options = self.currency_options();
+        let labels: Vec<String> = options.iter().map(|c| c.to_uppercase()).collect();
+        let selected = options.iter().position(|c| *c == self.config.currency);
+        let currency = widget::dropdown::popup_dropdown(
+            labels,
+            selected,
+            move |i| Message::SelectCurrency(options[i].clone()),
+            id,
+            Message::Surface,
+            |m| m,
+        )
+        // Slimmer than the default 8px all round, which made the footer too wide
+        // for the popup and squeezed the edit button out of sight.
+        .padding([2, 6]);
+
         // A plus reads as "add a coin", which is the reason to open this. Collapsing
         // uses an arrow rather than an X so it cannot be mistaken for the per-row
         // remove buttons it sits beside.
@@ -547,6 +642,7 @@ impl cosmic::Application for AppModel {
                 .into(),
                 widget::space::horizontal().into(),
                 browse.into(),
+                currency.into(),
                 edit.into(),
             ])
             .align_y(Alignment::Center)
@@ -672,28 +768,58 @@ impl cosmic::Application for AppModel {
                 self.quotes.retain(|q| q.id != slug);
             }
 
-            Message::Fetched(result) => {
+            Message::SelectCurrency(currency) => {
+                if currency == self.config.currency {
+                    return Task::none();
+                }
+                match self.config_handle.as_ref() {
+                    Some(handle) => {
+                        if let Err(err) = self.config.set_currency(handle, currency) {
+                            self.add_error = Some(format!("could not save: {err}"));
+                        }
+                    }
+                    None => self.config.currency = currency,
+                }
+                // If a fetch is already in flight, refresh is a no-op; that fetch is
+                // then recognised as outdated when it lands and a fresh one goes out.
+                return self.show_or_fetch();
+            }
+
+            Message::Fetched { coins, currency, result } => {
                 self.loading = false;
                 self.spin = 0.0;
+
+                // The coins or currency changed while this was in flight, so it
+                // answers a question nobody is asking any more. Applying it would
+                // show prices in the old currency under the newly chosen one, or
+                // miss a coin just added. Drop it and ask again, unless the answer
+                // is already remembered. This cannot loop: the new request matches
+                // the config, so its answer is kept.
+                if coins != self.config.effective_coins() || currency != self.config.currency {
+                    return self.show_or_fetch();
+                }
+
                 match result {
                     Ok(quotes) if !quotes.is_empty() => {
-                        crypto::save_cache(&quotes);
+                        crypto::save_cache(&quotes, &currency);
+                        self.recent.insert(
+                            currency.clone(),
+                            Recent { coins, quotes: quotes.clone(), at: Instant::now() },
+                        );
                         self.data_time = Some(Instant::now());
                         self.quotes = quotes;
+                        self.quotes_currency = currency;
                         self.stale = false;
                         self.error = None;
                     }
-                    // Keep whatever we already had; only flag it as stale.
+                    // Keep whatever we already had, flag it as stale, and say why.
                     Ok(_) | Err(_) => {
                         let reason = match result {
                             Err(e) => e,
                             _ => "no quotes returned".to_owned(),
                         };
-                        if self.quotes.is_empty() {
-                            self.error = Some(reason);
-                        } else {
-                            self.stale = true;
-                        }
+                        self.stale = !self.quotes.is_empty();
+                        self.error = Some(reason);
                     }
                 }
             }
@@ -703,7 +829,7 @@ impl cosmic::Application for AppModel {
                     || config.currency != self.config.currency;
                 self.config = config;
                 if refetch {
-                    return self.refresh();
+                    return self.show_or_fetch();
                 }
             }
 

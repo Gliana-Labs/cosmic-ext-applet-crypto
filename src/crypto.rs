@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 /// reference than `simple/price`, so the two endpoints disagree slightly.
 const API: &str = "https://api.coingecko.com/api/v3/coins/markets";
 
+/// Error returned for HTTP 429, matched by the UI so it can say when it will try
+/// again rather than just reporting the failure.
+pub const RATE_LIMITED: &str = "rate limited by CoinGecko";
+
 /// CoinGecko's edge rejects requests that arrive without a User-Agent, so one has to
 /// be set explicitly — reqwest sends none by default.
 const USER_AGENT: &str = concat!(
@@ -25,6 +29,22 @@ const USER_AGENT: &str = concat!(
 /// Sparkline points kept after downsampling. 168 hourly samples is far more detail
 /// than a 64px-wide graph can show.
 const SPARK_POINTS: usize = 48;
+
+/// Fiat currencies offered in the picker, sorted by code.
+///
+/// A short list on purpose. libcosmic's dropdown grows its menu to fit every entry
+/// and cannot scroll, so a long list runs off the bottom of the screen and the end
+/// of it cannot be reached; CoinGecko's full set of 45 national currencies did
+/// exactly that. Fourteen fit even on a 1080p screen. Any other code CoinGecko
+/// supports still works when set by hand as `currency` in the config, and is then
+/// shown in the picker too.
+///
+/// CoinGecko quotes every one of these directly, so no exchange-rate source is
+/// involved and the prices, the 24h move and the sparkline all stay consistent.
+pub const CURRENCIES: &[&str] = &[
+    "aud", "brl", "cad", "chf", "cny", "eur", "gbp", "hkd", "idr", "inr", "jpy", "krw",
+    "sgd", "usd",
+];
 
 /// One coin's price in the display currency, its 24h move, and a 7-day price series.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,7 +97,7 @@ pub async fn fetch(ids: &[String], vs: &str) -> Result<Vec<Quote>, String> {
         .map_err(|e| format!("request failed: {e}"))?;
 
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err("rate limited by CoinGecko".to_owned());
+        return Err(RATE_LIMITED.to_owned());
     }
     if !response.status().is_success() {
         return Err(format!("CoinGecko returned {}", response.status()));
@@ -121,8 +141,26 @@ fn cache_path() -> Option<std::path::PathBuf> {
 #[derive(Serialize, Deserialize)]
 pub struct CachedQuotes {
     pub quotes: Vec<Quote>,
+    /// The currency the prices are in. Without it, switching currency and restarting
+    /// would show the old prices under the new symbol until the next fetch.
+    #[serde(default = "legacy_cache_currency")]
+    pub currency: String,
     /// Unix seconds at which these were fetched.
     pub fetched_at: u64,
+}
+
+/// Caches written before the currency was recorded. The picker did not exist then,
+/// so they were in the default currency unless the config had been edited by hand.
+fn legacy_cache_currency() -> String {
+    "usd".to_owned()
+}
+
+/// What was read back from the cache: the quotes, their currency, and how many
+/// seconds old they are.
+pub struct Cached {
+    pub quotes: Vec<Quote>,
+    pub currency: String,
+    pub age: u64,
 }
 
 fn now_secs() -> u64 {
@@ -134,34 +172,38 @@ fn now_secs() -> u64 {
 
 /// Reads the cached quotes and their age in seconds. Any failure — missing file,
 /// unreadable, written by an older version — is simply treated as no cache.
-pub fn load_cache() -> Option<(Vec<Quote>, u64)> {
+pub fn load_cache() -> Option<Cached> {
     load_cache_from(&cache_path()?)
 }
 
 /// Best-effort write of the latest quotes. A failure here must never affect what is
 /// on screen, so the result is discarded.
-pub fn save_cache(quotes: &[Quote]) {
+pub fn save_cache(quotes: &[Quote], currency: &str) {
     let Some(path) = cache_path() else { return };
-    save_cache_to(&path, quotes);
+    save_cache_to(&path, quotes, currency);
 }
 
 // The path is taken explicitly by these two so tests can exercise them without
 // mutating XDG_CACHE_HOME, which would race across parallel test threads.
 
-fn load_cache_from(path: &std::path::Path) -> Option<(Vec<Quote>, u64)> {
+fn load_cache_from(path: &std::path::Path) -> Option<Cached> {
     let raw = std::fs::read(path).ok()?;
     let cached: CachedQuotes = serde_json::from_slice(&raw).ok()?;
     let age = now_secs().saturating_sub(cached.fetched_at);
-    Some((cached.quotes, age))
+    Some(Cached { quotes: cached.quotes, currency: cached.currency, age })
 }
 
-fn save_cache_to(path: &std::path::Path, quotes: &[Quote]) {
+fn save_cache_to(path: &std::path::Path, quotes: &[Quote], currency: &str) {
     if let Some(dir) = path.parent() {
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
     }
-    let payload = CachedQuotes { quotes: quotes.to_vec(), fetched_at: now_secs() };
+    let payload = CachedQuotes {
+        quotes: quotes.to_vec(),
+        currency: currency.to_owned(),
+        fetched_at: now_secs(),
+    };
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = std::fs::write(path, bytes);
     }
@@ -315,13 +357,35 @@ pub fn sparkline_svg(
 }
 
 /// Currency symbol for the display currency, falling back to the uppercased code.
+///
+/// Symbols follow CLDR's English forms, which disambiguate the shared ones: `CN¥`
+/// beside `¥` for the yen, `A$` and `CA$` beside `$`. Currencies whose symbol is
+/// normally written after the amount (`zł`, `kr`, `Kč`) or is shared with no
+/// standard disambiguation keep the code instead, which is never ambiguous.
 pub fn currency_prefix(vs: &str) -> String {
     match vs {
         "usd" => "$",
         "eur" => "€",
         "gbp" => "£",
         "jpy" => "¥",
+        "cny" => "CN¥",
+        "krw" => "₩",
+        "inr" => "₹",
         "idr" => "Rp",
+        "aud" => "A$",
+        "cad" => "CA$",
+        "hkd" => "HK$",
+        "nzd" => "NZ$",
+        "twd" => "NT$",
+        "mxn" => "MX$",
+        "brl" => "R$",
+        "ils" => "₪",
+        "vnd" => "₫",
+        "php" => "₱",
+        "ngn" => "₦",
+        "uah" => "₴",
+        "try" => "₺",
+        "rub" => "₽",
         other => return format!("{} ", other.to_uppercase()),
     }
     .to_owned()
@@ -664,12 +728,91 @@ mod tests {
             sparkline: vec![1.0, 2.0, 3.0],
         }];
 
-        save_cache_to(&path, &quotes);
-        let (loaded, age) = load_cache_from(&path).expect("cache should read back");
-        assert_eq!(loaded, quotes);
-        assert!(age < 5, "freshly written cache reported age {age}s");
+        save_cache_to(&path, &quotes, "cny");
+        let cached = load_cache_from(&path).expect("cache should read back");
+        assert_eq!(cached.quotes, quotes);
+        assert_eq!(cached.currency, "cny", "the cache must remember its currency");
+        assert!(cached.age < 5, "freshly written cache reported age {}s", cached.age);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A cache written by v0.1.5 or earlier has no currency field. It must still load
+    /// rather than read as corrupt, which would cost a request on every upgrade.
+    #[test]
+    fn cache_without_a_currency_reads_as_usd() {
+        let path = scratch_cache("legacy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"quotes":[{"id":"bitcoin","symbol":"BTC","price":77000.0,"change":6.4,"sparkline":[]}],"fetched_at":0}"#,
+        )
+        .unwrap();
+
+        let cached = load_cache_from(&path).expect("legacy cache should still load");
+        assert_eq!(cached.currency, "usd");
+        assert_eq!(cached.quotes.len(), 1);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn currency_list_is_sorted_unique_lowercase_codes() {
+        assert!(CURRENCIES.windows(2).all(|w| w[0] < w[1]), "must be sorted and unique");
+        for code in CURRENCIES {
+            assert_eq!(code.len(), 3, "{code} is not an ISO 4217 code");
+            assert!(code.chars().all(|c| c.is_ascii_lowercase()), "{code} must be lowercase");
+        }
+        for wanted in ["usd", "eur", "cny", "idr", "jpy"] {
+            assert!(CURRENCIES.contains(&wanted), "{wanted} missing from the picker");
+        }
+    }
+
+    #[test]
+    fn shared_symbols_are_disambiguated() {
+        assert_eq!(currency_prefix("usd"), "$");
+        assert_eq!(currency_prefix("jpy"), "¥");
+        assert_eq!(currency_prefix("cny"), "CN¥");
+        assert_eq!(currency_prefix("aud"), "A$");
+        // No prefix symbol: the code, with a space so it does not run into the digits.
+        assert_eq!(currency_prefix("pln"), "PLN ");
+        assert_eq!(currency_prefix("chf"), "CHF ");
+    }
+
+    /// Every code offered in the picker must be one CoinGecko actually quotes, or
+    /// choosing it would leave the popup with an error.
+    #[tokio::test]
+    #[ignore]
+    async fn every_offered_currency_is_supported_by_coingecko() {
+        let supported: Vec<String> = reqwest::Client::new()
+            .get("https://api.coingecko.com/api/v3/simple/supported_vs_currencies")
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .expect("request failed")
+            .json()
+            .await
+            .expect("could not parse");
+
+        for code in CURRENCIES {
+            assert!(supported.iter().any(|s| s == code), "CoinGecko does not quote {code}");
+        }
+    }
+
+    /// The same coin quoted in two currencies must differ by roughly the exchange
+    /// rate, which shows `vs_currency` is honoured end to end.
+    #[tokio::test]
+    #[ignore]
+    async fn prices_come_back_in_the_requested_currency() {
+        let ids = vec!["bitcoin".to_owned()];
+        let usd = fetch(&ids, "usd").await.expect("usd fetch failed")[0].price;
+        let cny = fetch(&ids, "cny").await.expect("cny fetch failed")[0].price;
+        let ratio = cny / usd;
+        println!("BTC {}{} = {}{}  (ratio {ratio:.3})",
+            currency_prefix("usd"), format_amount(usd),
+            currency_prefix("cny"), format_amount(cny));
+        // USD/CNY has sat between 6 and 8 for over a decade.
+        assert!((5.0..9.0).contains(&ratio), "CNY/USD ratio {ratio} is implausible");
     }
 
     #[test]

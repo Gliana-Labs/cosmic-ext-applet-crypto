@@ -57,6 +57,12 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.6" date="2026-12-01">
+      <description>
+        <p>Choose the currency prices are shown in from a dropdown in the popup: AUD, BRL, CAD, CHF, CNY, EUR, GBP, HKD, IDR, INR, JPY, KRW, SGD or USD.</p>
+        <p>When CoinGecko rate limits requests, the popup now says so and when it will try again.</p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-08-31">
       <description>
         <p>The applet now follows desktop theme changes while running.</p>

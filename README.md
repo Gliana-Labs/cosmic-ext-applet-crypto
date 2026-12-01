@@ -8,7 +8,7 @@ BTC   ╱▔      $77,318   ▲ 5.1%
 ETH   ╱▔       $2,444   ▲ 7.2%
 SOL   ╱▔       $93.75   ▲ 11.1%
 BNB   ╱▔      $694.09   ▲ 9.5%
-⟳  just updated              All coins   +
+⟳  now                  All coins  USD ▾  +
 ```
 
 ## Install
@@ -66,6 +66,14 @@ the string. A typo is rejected before anything is saved.
 
 The coin symbol links to its CoinGecko page; **All coins** opens the market list.
 
+**Currency** — the dropdown in the footer sets the currency prices are quoted in:
+AUD, BRL, CAD, CHF, CNY, EUR, GBP, HKD, IDR, INR, JPY, KRW, SGD or USD. CoinGecko
+quotes each one directly, so the price, the 24h move and the sparkline all come from
+the same source with no conversion step. The list is kept short because the dropdown
+cannot scroll; any other code CoinGecko supports (see its
+[`supported_vs_currencies`](https://api.coingecko.com/api/v3/simple/supported_vs_currencies))
+works when set by hand as `currency` below, and then appears in the dropdown too.
+
 ## Configuration
 
 Settings live in `~/.config/cosmic/io.github.Zetakai.cosmic-ext-applet-crypto/v1/`.
@@ -73,7 +81,7 @@ Settings live in `~/.config/cosmic/io.github.Zetakai.cosmic-ext-applet-crypto/v1
 | Key | Default | Meaning |
 |---|---|---|
 | `coins` | `["bitcoin","ethereum","binancecoin","ripple","solana"]` | CoinGecko slugs |
-| `currency` | `"usd"` | Fiat code prices are quoted in |
+| `currency` | `"usd"` | Fiat code prices are quoted in; also set from the footer dropdown |
 | `panel_coin` | `"bitcoin"` | Which coin the panel label tracks |
 | `panel_style` | `Icon` | `Icon`, `Compact`, `Minimal`, or `Full` |
 | `refresh_secs` | `60` | Seconds between refreshes, clamped to 30–3600 |
@@ -103,7 +111,13 @@ style explicitly overrides that.
   therefore does not spend an API call.
 - **Failed refresh** — the last good prices stay on screen, marked `(stale)`, rather
   than the panel going blank.
-- **Rate limited (HTTP 429)** — reported as such, with the cached prices left in place.
+- **Rate limited (HTTP 429)** — the cached prices stay in place and the popup says
+  when the next attempt is due. CoinGecko's keyless tier allows roughly 5–15 requests
+  a minute per IP address.
+- **Switching currency** — prices already fetched in a currency within the refresh
+  interval are reused, so flipping back and forth costs no requests. Until the new
+  prices arrive, the old ones keep their own symbol rather than briefly showing
+  dollars as yuan.
 - **Unknown coin id** — dropped from the list; every other coin still renders.
 - **Decimals scale with price**, so sub-dollar coins stay readable:
   `$77,318` · `$93.75` · `$0.0841`.
