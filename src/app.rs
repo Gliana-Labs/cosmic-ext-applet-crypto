@@ -252,15 +252,19 @@ impl AppModel {
     fn show_or_fetch(&mut self) -> Task<cosmic::Action<Message>> {
         let coins = self.config.effective_coins();
         let interval = self.config.refresh_interval();
-        if let Some(recent) = self.recent.get(&self.config.currency) {
-            if recent.coins == coins && recent.at.elapsed() < interval {
-                self.quotes = recent.quotes.clone();
-                self.quotes_currency = self.config.currency.clone();
-                self.data_time = Some(recent.at);
-                self.stale = false;
-                self.error = None;
-                return Task::none();
-            }
+        if let Some(recent) = self.recent.get(&self.config.currency)
+            && recent.coins == coins
+            && recent.at.elapsed() < interval
+        {
+            // Write it through to disk too, with its real age, so a restart
+            // finds the currency on screen rather than the last one fetched.
+            crypto::save_cache(&recent.quotes, &self.config.currency, recent.at.elapsed().as_secs());
+            self.quotes = recent.quotes.clone();
+            self.quotes_currency = self.config.currency.clone();
+            self.data_time = Some(recent.at);
+            self.stale = false;
+            self.error = None;
+            return Task::none();
         }
         self.refresh()
     }
@@ -302,14 +306,17 @@ impl cosmic::Application for AppModel {
                 Ok(config) => config,
                 Err((_errors, config)) => config,
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .normalized();
 
         // Load the previous run's prices so the panel and popup are populated
         // instantly, without waiting on — or depending on — a network round trip.
         let cached = crypto::load_cache();
         let interval = config.refresh_interval().as_secs();
         let (quotes, quotes_currency, cache_age) = match cached {
-            Some(c) => (c.quotes, c.currency, Some(c.age)),
+            // A cache from before v0.1.6 records no currency. It was written in
+            // whatever the config named, which nothing but a hand edit could change.
+            Some(c) => (c.quotes, c.currency.unwrap_or_else(|| config.currency.clone()), Some(c.age)),
             None => (Vec::new(), config.currency.clone(), None),
         };
 
@@ -564,11 +571,16 @@ impl cosmic::Application for AppModel {
 
         // Why the last refresh failed, just above the footer and the refresh
         // button it relates to. A rate limit clears on its own, so for that case
-        // say when the next attempt is due instead of leaving it as a bare error.
+        // say that it retries by itself, and the longest it will wait: the next
+        // timer tick, which may come sooner, as may a manual refresh.
         if let Some(error) = &self.error {
             let text = if error == crypto::RATE_LIMITED {
                 let secs = self.config.refresh_interval().as_secs();
-                let wait = if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) };
+                let wait = if secs < 60 {
+                    format!("{secs}s")
+                } else {
+                    format!("{}m", secs.div_ceil(60))
+                };
                 fl!("rate-limited", wait = wait)
             } else {
                 error.clone()
@@ -772,10 +784,16 @@ impl cosmic::Application for AppModel {
                 if currency == self.config.currency {
                     return Task::none();
                 }
+                // An error from before the switch would otherwise sit under the new
+                // currency while its fetch runs, reading as if the new pick failed.
+                self.error = None;
                 match self.config_handle.as_ref() {
                     Some(handle) => {
+                        // set_currency changes the value in memory before writing, so
+                        // on failure the switch still applies for this session. Say
+                        // so where it will be seen; add_error only shows in edit mode.
                         if let Err(err) = self.config.set_currency(handle, currency) {
-                            self.add_error = Some(format!("could not save: {err}"));
+                            self.error = Some(format!("could not save currency: {err}"));
                         }
                     }
                     None => self.config.currency = currency,
@@ -789,22 +807,39 @@ impl cosmic::Application for AppModel {
                 self.loading = false;
                 self.spin = 0.0;
 
-                // The coins or currency changed while this was in flight, so it
-                // answers a question nobody is asking any more. Applying it would
-                // show prices in the old currency under the newly chosen one, or
-                // miss a coin just added. Drop it and ask again, unless the answer
-                // is already remembered. This cannot loop: the new request matches
-                // the config, so its answer is kept.
-                if coins != self.config.effective_coins() || currency != self.config.currency {
+                // The coins or currency may have changed while this was in flight.
+                // A removed coin is simply dropped from the answer, which still
+                // covers everything wanted. A coin added mid-flight is not in it,
+                // so the answer is incomplete and is asked again.
+                let wanted = self.config.effective_coins();
+                let covers = wanted.iter().all(|c| coins.contains(c));
+                let result = result
+                    .map(|quotes| quotes.into_iter().filter(|q| wanted.contains(&q.id)).collect::<Vec<_>>());
+
+                // An answer in a currency no longer selected cannot be shown — it
+                // would put old-currency prices under the new symbol — but it is
+                // still good, so it is remembered for switching back before moving
+                // on. This cannot loop: the next request matches the config, so its
+                // answer is kept.
+                if currency != self.config.currency || !covers {
+                    if covers
+                        && let Ok(quotes) = &result
+                        && !quotes.is_empty()
+                    {
+                        self.recent.insert(
+                            currency,
+                            Recent { coins: wanted, quotes: quotes.clone(), at: Instant::now() },
+                        );
+                    }
                     return self.show_or_fetch();
                 }
 
                 match result {
                     Ok(quotes) if !quotes.is_empty() => {
-                        crypto::save_cache(&quotes, &currency);
+                        crypto::save_cache(&quotes, &currency, 0);
                         self.recent.insert(
                             currency.clone(),
-                            Recent { coins, quotes: quotes.clone(), at: Instant::now() },
+                            Recent { coins: wanted, quotes: quotes.clone(), at: Instant::now() },
                         );
                         self.data_time = Some(Instant::now());
                         self.quotes = quotes;
@@ -825,6 +860,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::UpdateConfig(config) => {
+                let config = config.normalized();
                 let refetch = config.coins != self.config.coins
                     || config.currency != self.config.currency;
                 self.config = config;

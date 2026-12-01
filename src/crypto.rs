@@ -142,24 +142,20 @@ fn cache_path() -> Option<std::path::PathBuf> {
 pub struct CachedQuotes {
     pub quotes: Vec<Quote>,
     /// The currency the prices are in. Without it, switching currency and restarting
-    /// would show the old prices under the new symbol until the next fetch.
-    #[serde(default = "legacy_cache_currency")]
-    pub currency: String,
+    /// would show the old prices under the new symbol until the next fetch. Absent
+    /// in caches written before v0.1.6, which were always in whatever currency the
+    /// config named at the time.
+    #[serde(default)]
+    pub currency: Option<String>,
     /// Unix seconds at which these were fetched.
     pub fetched_at: u64,
 }
 
-/// Caches written before the currency was recorded. The picker did not exist then,
-/// so they were in the default currency unless the config had been edited by hand.
-fn legacy_cache_currency() -> String {
-    "usd".to_owned()
-}
-
-/// What was read back from the cache: the quotes, their currency, and how many
-/// seconds old they are.
+/// What was read back from the cache: the quotes, their currency (None for a cache
+/// from before v0.1.6), and how many seconds old they are.
 pub struct Cached {
     pub quotes: Vec<Quote>,
-    pub currency: String,
+    pub currency: Option<String>,
     pub age: u64,
 }
 
@@ -176,11 +172,11 @@ pub fn load_cache() -> Option<Cached> {
     load_cache_from(&cache_path()?)
 }
 
-/// Best-effort write of the latest quotes. A failure here must never affect what is
-/// on screen, so the result is discarded.
-pub fn save_cache(quotes: &[Quote], currency: &str) {
+/// Best-effort write of the latest quotes, fetched `age_secs` ago. A failure here
+/// must never affect what is on screen, so the result is discarded.
+pub fn save_cache(quotes: &[Quote], currency: &str, age_secs: u64) {
     let Some(path) = cache_path() else { return };
-    save_cache_to(&path, quotes, currency);
+    save_cache_to(&path, quotes, currency, age_secs);
 }
 
 // The path is taken explicitly by these two so tests can exercise them without
@@ -193,7 +189,7 @@ fn load_cache_from(path: &std::path::Path) -> Option<Cached> {
     Some(Cached { quotes: cached.quotes, currency: cached.currency, age })
 }
 
-fn save_cache_to(path: &std::path::Path, quotes: &[Quote], currency: &str) {
+fn save_cache_to(path: &std::path::Path, quotes: &[Quote], currency: &str, age_secs: u64) {
     if let Some(dir) = path.parent() {
         if std::fs::create_dir_all(dir).is_err() {
             return;
@@ -201,8 +197,8 @@ fn save_cache_to(path: &std::path::Path, quotes: &[Quote], currency: &str) {
     }
     let payload = CachedQuotes {
         quotes: quotes.to_vec(),
-        currency: currency.to_owned(),
-        fetched_at: now_secs(),
+        currency: Some(currency.to_owned()),
+        fetched_at: now_secs().saturating_sub(age_secs),
     };
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = std::fs::write(path, bytes);
@@ -728,19 +724,26 @@ mod tests {
             sparkline: vec![1.0, 2.0, 3.0],
         }];
 
-        save_cache_to(&path, &quotes, "cny");
+        save_cache_to(&path, &quotes, "cny", 0);
         let cached = load_cache_from(&path).expect("cache should read back");
         assert_eq!(cached.quotes, quotes);
-        assert_eq!(cached.currency, "cny", "the cache must remember its currency");
+        assert_eq!(cached.currency.as_deref(), Some("cny"), "the cache must remember its currency");
         assert!(cached.age < 5, "freshly written cache reported age {}s", cached.age);
+
+        // Quotes re-saved from memory keep their original fetch time, so a restart
+        // judges their staleness correctly.
+        save_cache_to(&path, &quotes, "cny", 45);
+        let cached = load_cache_from(&path).expect("cache should read back");
+        assert!((45..50).contains(&cached.age), "re-saved cache reported age {}s", cached.age);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A cache written by v0.1.5 or earlier has no currency field. It must still load
-    /// rather than read as corrupt, which would cost a request on every upgrade.
+    /// rather than read as corrupt, which would cost a request on every upgrade, and
+    /// must not claim a currency it may not be in.
     #[test]
-    fn cache_without_a_currency_reads_as_usd() {
+    fn cache_without_a_currency_loads_with_none() {
         let path = scratch_cache("legacy");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -750,7 +753,7 @@ mod tests {
         .unwrap();
 
         let cached = load_cache_from(&path).expect("legacy cache should still load");
-        assert_eq!(cached.currency, "usd");
+        assert_eq!(cached.currency, None);
         assert_eq!(cached.quotes.len(), 1);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();

@@ -57,6 +57,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.7" date="2026-12-01">
+      <description>
+        <p>Refinements to the currency picker: fewer requests when switching back and forth, prices labelled correctly after upgrading with a hand-set currency, and a visible message if the choice cannot be saved.</p>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-01">
       <description>
         <p>Choose the currency prices are shown in from a dropdown in the popup: AUD, BRL, CAD, CHF, CNY, EUR, GBP, HKD, IDR, INR, JPY, KRW, SGD or USD.</p>

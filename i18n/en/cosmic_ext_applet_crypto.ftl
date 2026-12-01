@@ -22,4 +22,4 @@ updated-now = now
 updated-min = { $n }m ago
 updated-hr = { $n }h ago
 never-updated = no data yet
-rate-limited = CoinGecko is rate limiting requests. Trying again in { $wait }.
+rate-limited = CoinGecko is rate limiting requests. Retrying automatically within { $wait }.

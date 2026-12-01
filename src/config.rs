@@ -61,6 +61,19 @@ impl Config {
         }
     }
 
+    /// Tidies values a hand-edited config may carry. The currency is compared
+    /// against lowercase codes and used for symbol lookup, so `"USD"` or `" usd"`
+    /// would otherwise show up as a second USD in the picker and lose its `$`; an
+    /// empty one falls back to the default rather than requesting no currency.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.currency = self.currency.trim().to_lowercase();
+        if self.currency.is_empty() {
+            self.currency = Self::default().currency;
+        }
+        self
+    }
+
     /// CoinGecko's public tier is rate limited, so never poll faster than 30s.
     pub fn refresh_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.refresh_secs.clamp(30, 3600))
@@ -74,5 +87,19 @@ impl Config {
             .find(|c| **c == self.panel_coin)
             .or_else(|| coins.first())
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_edited_currency_is_normalized() {
+        let with = |currency: &str| Config { currency: currency.to_owned(), ..Config::default() };
+        assert_eq!(with(" USD ").normalized().currency, "usd");
+        assert_eq!(with("Eur").normalized().currency, "eur");
+        assert_eq!(with("").normalized().currency, "usd");
+        assert_eq!(with("cny").normalized().currency, "cny");
     }
 }
